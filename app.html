@@ -6,7 +6,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="-1">
 <meta http-equiv="Surrogate-Control" content="no-store">
-<!-- v4.2-confirmed-per-record-sync -->
+<!-- v4.3-confirmed-per-record-sync -->
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <link rel="icon" type="image/jpeg" href="cake-cart-icon.jpg?v=1">
 <link rel="apple-touch-icon" href="cake-cart-icon.jpg?v=1">
@@ -15,7 +15,7 @@
 <meta name="apple-mobile-web-app-title" content="Cake Cart">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#FBF7F2">
-<title>The Cake Cart — Business Manager v4.2</title>
+<title>The Cake Cart — Business Manager v4.3</title>
 <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;600;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -794,28 +794,65 @@ let savePromise = Promise.resolve();
 let loadBusy=false;
 let syncError='';
 let lastRefresh=0;
+let pendingDurable=true;
+let storageDbPromise;
+let storageWriteChain=Promise.resolve();
+function storageDb(){
+  if(!storageDbPromise) storageDbPromise=new Promise((resolve,reject)=>{
+    const req=indexedDB.open('cake-cart-sync-v43',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('state');
+    req.onsuccess=()=>resolve(req.result); req.onerror=()=>reject(req.error);
+    req.onblocked=()=>reject(new Error('Local database blocked'));
+  }).catch(e=>{storageDbPromise=null;throw e;});
+  return storageDbPromise;
+}
+async function dbRead(key){const db=await storageDb();return new Promise((resolve,reject)=>{const tx=db.transaction('state','readonly'),r=tx.objectStore('state').get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
+function dbWrite(key,value){const copy=JSON.parse(JSON.stringify(value));const work=storageWriteChain.catch(()=>{}).then(async()=>{const db=await storageDb();return new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite');tx.objectStore('state').put(copy,key);tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('Storage transaction aborted'));});});storageWriteChain=work;return work;}
 
 function cleanRecordId(id) { return String(id == null ? '' : id).replace(/^'/, '').trim(); }
 function schemaFor(sheet) { return sheet === 'Orders' ? ORDER_KEYS : sheet === 'Packaging' ? PACK_KEYS : EXP_KEYS; }
 function localKeyFor(sheet) { return sheet === 'Orders' ? 'cc_o' : 'cc_e'; }
 function localListFor(sheet) { return sheet === 'Orders' ? orders : sheet === 'Packaging' ? packRows : expenses; }
-function saveLocalCache() {
-  localStorage.setItem('cc_o', JSON.stringify(orders));
-  localStorage.setItem('cc_e', JSON.stringify(expenses));
-  localStorage.setItem('cc_packaging_shared_cache', JSON.stringify(packRows));
+async function saveLocalCache() {
+  const cache={orders,expenses,packRows};
+  try {
+    await dbWrite('cache',cache);
+    // Remove only redundant caches, and only after IndexedDB confirms its transaction.
+    for(const key of ['cc_o','cc_e','cc_packaging_shared_cache']) {try{localStorage.removeItem(key);}catch(e){}}
+    return true;
+  } catch(e) {
+    console.warn('IndexedDB cache unavailable',e);
+    try {localStorage.setItem('cc_o',JSON.stringify(orders));localStorage.setItem('cc_e',JSON.stringify(expenses));localStorage.setItem('cc_packaging_shared_cache',JSON.stringify(packRows));return true;}
+    catch(err){console.warn('Optional offline cache unavailable',err);return false;}
+  }
 }
 function readLocalJson(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key) || JSON.stringify(fallback)); }
   catch(e) { console.error('Unreadable local data', key, e); return fallback; }
 }
-function readPending() {
-  const values = readLocalJson(PENDING_KEY, []);
-  return Array.isArray(values) ? values.filter(x => x && (['Orders','Expenses','Packaging'].includes(x.sheet)) && x.id) : [];
+async function readPending() {
+  let values;
+  try {values=await dbRead('pending');}catch(e){console.warn('Pending database read failed',e);}
+  const legacy=readLocalJson(PENDING_KEY,[]);
+  const merged=new Map();
+  for(const x of [...(Array.isArray(values)?values:[]),...(Array.isArray(legacy)?legacy:[])]) {
+    if(!x||!['Orders','Expenses','Packaging'].includes(x.sheet)||!x.id)continue;
+    const key=x.sheet+'|'+cleanRecordId(x.id),old=merged.get(key);
+    if(!old||Number(x.queuedAt||0)>=Number(old.queuedAt||0))merged.set(key,x);
+  }
+  return [...merged.values()];
 }
-function savePending() {
-  // Never lose queued changes silently when iOS storage is full.
-  localStorage.setItem(PENDING_KEY, JSON.stringify(pendingChanges));
-  showPendingStatus();
+async function savePending() {
+  try {
+    await dbWrite('pending',pendingChanges);
+    try{localStorage.removeItem(PENDING_KEY);}catch(e){}
+    pendingDurable=true;
+  } catch(e) {
+    console.warn('Pending database write failed',e);
+    try{localStorage.setItem(PENDING_KEY,JSON.stringify(pendingChanges));pendingDurable=true;}
+    catch(err){console.error('Pending storage unavailable',err);pendingDurable=false;}
+  }
+  showPendingStatus();return pendingDurable;
 }
 function showPendingStatus() {
   let el = document.getElementById('cc-pending-status');
@@ -830,7 +867,7 @@ function queueChange(sheet, action, recordOrId) {
   const change = {sheet:sheet, action:action, id:id, record:action === 'delete' ? null : {...recordOrId}, queuedAt:Date.now()};
   pendingChanges = pendingChanges.filter(p => !(p.sheet === sheet && cleanRecordId(p.id) === id));
   pendingChanges.push(change);
-  savePending();
+  showPendingStatus();
 }
 function applyPendingToLocal() {
   for(const change of pendingChanges) {
@@ -932,6 +969,7 @@ async function flushPending() {
   syncError='';
   if(!pendingChanges.length) { showPendingStatus(); return true; }
   saveBusy=true; setSpin(true);
+  await savePending();
   setSyncBar('Syncing ' + pendingChanges.length + ' pending change(s)…', 'syncing');
   try {
     const failures=[];
@@ -941,7 +979,7 @@ async function flushPending() {
       // A new edit to the same record can supersede an in-flight operation.
       if(pendingChanges.includes(change)) {
         pendingChanges=pendingChanges.filter(p=>p!==change);
-        savePending();
+        await savePending();
       }
       const snapshot=sheetSnapshot[change.sheet];
       const idx=snapshot.findIndex(x => cleanRecordId(x.id) === change.id);
@@ -952,13 +990,14 @@ async function flushPending() {
     }
     if(failures.length) throw new Error(failures.join('; '));
     if(pendingChanges.length) { setSyncBar('New changes queued — tap to sync','syncing'); return false; }
+    await saveLocalCache();
     setSyncBar('Saved to Google Sheets ✓', 'success');
     setTimeout(hideSyncBar, 3500);
     return true;
   } catch(e) {
     syncError=e.message;
     console.error('Google Sheets sync failed:', e);
-    setSyncBar('⚠️ ' + pendingChanges.length + ' pending: '+e.message+' — tap pending notice to retry.', 'error');
+    setSyncBar(pendingDurable ? '⚠️ ' + pendingChanges.length + ' pending: '+e.message+' — tap pending notice to retry.' : '⚠️ Unsaved changes in memory only. Keep app open and retry: '+e.message, 'error');
     return false;
   } finally {
     saveBusy=false; setSpin(false); showPendingStatus();
@@ -969,12 +1008,15 @@ async function loadData() {
   loadBusy=true;
   try {
   syncError='';
-  orders = readLocalJson('cc_o', []);
-  expenses = readLocalJson('cc_e', []);
-  packRows = readLocalJson('cc_packaging_shared_cache', []);
+  if(pendingChanges.length&&!pendingDurable) {await flushPending();if(pendingChanges.length&&!pendingDurable)return false;}
+  let cache;try{cache=await dbRead('cache');}catch(e){console.warn('Offline cache read failed',e);}
+  orders = Array.isArray(cache?.orders)?cache.orders:readLocalJson('cc_o', []);
+  expenses = Array.isArray(cache?.expenses)?cache.expenses:readLocalJson('cc_e', []);
+  packRows = Array.isArray(cache?.packRows)?cache.packRows:readLocalJson('cc_packaging_shared_cache', []);
   // Use the cached lists as the offline edit baseline, not an empty snapshot.
   for(const sheet of ['Orders','Expenses','Packaging']) setSheetSnapshot(sheet,localListFor(sheet));
-  pendingChanges = readPending();
+  pendingChanges = await readPending();
+  if(pendingChanges.length) await savePending();
   applyPendingToLocal();
   showPendingStatus();
   setSyncBar('Loading Google Sheets…','syncing'); setSpin(true);
@@ -987,13 +1029,13 @@ async function loadData() {
     // Server is authoritative except for changes explicitly waiting in the queue.
     orders=sheetOrders; expenses=sheetExpenses;
     applyPendingToLocal();
-    saveLocalCache();
+    await saveLocalCache();
     setSyncBar(pendingChanges.length ? 'Google Sheets loaded — ' + pendingChanges.length + ' pending changes' : 'Synced ✓ — '+orders.length+' orders','success');
     setTimeout(hideSyncBar, 3500);
   } catch(e) {
     syncError=e.message;
     console.error('Read failed, retaining local cache and pending changes:', e);
-    setSyncBar('⚠️ Offline — showing this device’s cached data', 'error');
+    setSyncBar('⚠️ Read failed: '+e.message+' — showing cached data', 'error');
   } finally {setSpin(false); showPendingStatus();}
   try {
     const remote=(await sheetGet('Packaging')).map(r=>rowToLocalRecord(r,'Packaging'));
@@ -1005,10 +1047,10 @@ async function loadData() {
       if(!missing.length) localStorage.setItem('cc_packaging_migration_reviewed','1');
       else if(confirm('Import '+missing.length+' device-only packaging sizes into shared stock? Existing shared quantities will not be overwritten.')) {
         for(const x of missing) { const record={id:packId(x.type,x.size),type:x.type,size:x.size,qty:Number(x.qty)||0}; queueChange('Packaging','upsert',record); }
-        applyPendingToLocal(); localStorage.setItem('cc_packaging_migration_reviewed','1');
+        applyPendingToLocal(); if(await savePending()) localStorage.setItem('cc_packaging_migration_reviewed','1');
       }
     }
-    saveLocalCache();
+    await saveLocalCache();
   } catch(e) { syncError=e.message; console.error('Packaging read failed',e); setSyncBar('Packaging sync unavailable: '+e.message,'error'); }
   renderPackagingStock(); updatePackagingOptions(); updateStockSizeDropdown();
   // Retry after the list has been loaded; failed changes remain visibly pending.
@@ -1039,7 +1081,7 @@ async function saveData() {
         if(!currentIds.has(id)) queueChange(sheet,'delete',id);
       }
     }
-    saveLocalCache();
+    await savePending();
   } catch(e) {
     console.error('Unable to queue changes on this device:',e);
     setSyncBar('⚠️ Device storage failed. Do not close this order — copy its details.', 'error');
@@ -1089,7 +1131,7 @@ function renderDashboard() {
   document.getElementById('dash-greeting-text').textContent=(h<12?'Good morning':h<17?'Good afternoon':'Good evening')+' 🎂';
   // Version badge - remove after confirming deployment
   const vBadge = document.getElementById('version-badge');
-  if(vBadge) vBadge.textContent = 'v4.2';
+  if(vBadge) vBadge.textContent = 'v4.3';
   const _nd=new Date(); const month=_nd.getFullYear()+'-'+String(_nd.getMonth()+1).padStart(2,'0');
   const inc=orders.filter(o=>!['Cancelled'].includes(o.status)&&o.date.startsWith(month)).reduce((s,o)=>s+(Number(o.paid)||0),0);
   const seenRdash={};
@@ -1290,7 +1332,7 @@ async function savePackagingStock(rows) {
   const old=new Map(packRows.map(x=>[x.id,x]));
   for(const x of next) { if(!old.has(x.id)||!recordsMatch(x,old.get(x.id),'Packaging')) queueChange('Packaging','upsert',x); old.delete(x.id); }
   for(const id of old.keys()) queueChange('Packaging','delete',id);
-  packRows=next; saveLocalCache(); return await flushPending();
+  packRows=next; await savePending(); return await flushPending();
 }
 function escapePack(s) { return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function upsertPackagingStock() {
@@ -2658,7 +2700,8 @@ async function executeOrderSave() {
   hideCenterLoading();
 
   if(saved === false) {
-    showToast('⚠️ Saved on this device only — tap the pending sync notice');
+    showToast(pendingDurable?'⚠️ Pending sync — tap the pending notice':'⚠️ Not saved. Keep app open and retry.');
+    if(!pendingDurable)return;
   } else {
     console.log('Save success');
   showToast(isEdit ? 'Order updated ✓' : 'Order saved ✓');
