@@ -791,6 +791,9 @@ let packRows = [];
 const PACK_KEYS = ['id','type','size','qty'];
 let saveBusy = false;
 let savePromise = Promise.resolve();
+let loadBusy=false;
+let syncError='';
+let lastRefresh=0;
 
 function cleanRecordId(id) { return String(id == null ? '' : id).replace(/^'/, '').trim(); }
 function schemaFor(sheet) { return sheet === 'Orders' ? ORDER_KEYS : sheet === 'Packaging' ? PACK_KEYS : EXP_KEYS; }
@@ -864,7 +867,8 @@ async function sheetGet(sheet) {
   const r = await fetchWithTimeout(SCRIPT_URL + '?sheet=' + encodeURIComponent(sheet) + '&_=' + Date.now(), {}, 14000);
   if(!r.ok) throw new Error('Google Sheets read HTTP ' + r.status);
   const rows = await r.json();
-  if(!Array.isArray(rows)) throw new Error('Unexpected Google Sheets response');
+  if(!Array.isArray(rows)) throw new Error(rows?.error || 'Unexpected Google Sheets response');
+  if(!rows.length || !Array.isArray(rows[0]) || String(rows[0][0]).trim().toLowerCase()!=='id') throw new Error('Invalid '+sheet+' headers');
   return rows.slice(1).filter(row => row[0] && String(row[0]).trim());
 }
 async function getRecordFromSheet(sheet, id) {
@@ -877,7 +881,7 @@ async function getRecordFromSheet(sheet, id) {
       const data=value.slice(1).find(row=>cleanRecordId(row[0])===id);
       return {ok:true,found:!!data,data:data||null};
     }
-    throw new Error('Backend not updated — deploy the new Apps Script version first');
+    throw new Error(value?.error || 'Backend verification response is invalid');
   }
   if(value.found && !Array.isArray(value.data)) throw new Error('Invalid verification response');
   return value;
@@ -894,6 +898,9 @@ function recordsMatch(expected, actual, sheet) {
   });
 }
 async function postChange(change) {
+  // If a prior attempt already succeeded, do not send the same write again.
+  const prior=await getRecordFromSheet(change.sheet,change.id);
+  if(change.action==='delete' ? !prior.found : prior.found && recordsMatch(change.record,rowToLocalRecord(prior.data,change.sheet),change.sheet)) return;
   const body = change.action === 'delete'
     ? {sheet:change.sheet, action:'delete', id:change.id}
     : {sheet:change.sheet, action:'upsert', data:objToRow(change.record, schemaFor(change.sheet))};
@@ -915,12 +922,14 @@ async function postChange(change) {
     if(!remote.found) throw new Error('Record not yet found in Google Sheets');
     const actual=rowToLocalRecord(remote.data, change.sheet);
     if(!recordsMatch(change.record, actual, change.sheet)) {
-      throw new Error('Saved record does not match — retry later');
+      const differing=schemaFor(change.sheet).filter(k=>!recordsMatch({...actual,[k]:change.record[k]},actual,change.sheet));
+      throw new Error('Verification mismatch: '+differing.join(', '));
     }
   }
 }
 async function flushPending() {
   if(saveBusy) return false;
+  syncError='';
   if(!pendingChanges.length) { showPendingStatus(); return true; }
   saveBusy=true; setSpin(true);
   setSyncBar('Syncing ' + pendingChanges.length + ' pending change(s)…', 'syncing');
@@ -942,10 +951,12 @@ async function flushPending() {
       else snapshot.push({...change.record});
     }
     if(failures.length) throw new Error(failures.join('; '));
+    if(pendingChanges.length) { setSyncBar('New changes queued — tap to sync','syncing'); return false; }
     setSyncBar('Saved to Google Sheets ✓', 'success');
     setTimeout(hideSyncBar, 3500);
     return true;
   } catch(e) {
+    syncError=e.message;
     console.error('Google Sheets sync failed:', e);
     setSyncBar('⚠️ ' + pendingChanges.length + ' pending: '+e.message+' — tap pending notice to retry.', 'error');
     return false;
@@ -954,9 +965,15 @@ async function flushPending() {
   }
 }
 async function loadData() {
+  if(loadBusy||saveBusy) return false;
+  loadBusy=true;
+  try {
+  syncError='';
   orders = readLocalJson('cc_o', []);
   expenses = readLocalJson('cc_e', []);
   packRows = readLocalJson('cc_packaging_shared_cache', []);
+  // Use the cached lists as the offline edit baseline, not an empty snapshot.
+  for(const sheet of ['Orders','Expenses','Packaging']) setSheetSnapshot(sheet,localListFor(sheet));
   pendingChanges = readPending();
   applyPendingToLocal();
   showPendingStatus();
@@ -974,6 +991,7 @@ async function loadData() {
     setSyncBar(pendingChanges.length ? 'Google Sheets loaded — ' + pendingChanges.length + ' pending changes' : 'Synced ✓ — '+orders.length+' orders','success');
     setTimeout(hideSyncBar, 3500);
   } catch(e) {
+    syncError=e.message;
     console.error('Read failed, retaining local cache and pending changes:', e);
     setSyncBar('⚠️ Offline — showing this device’s cached data', 'error');
   } finally {setSpin(false); showPendingStatus();}
@@ -991,11 +1009,14 @@ async function loadData() {
       }
     }
     saveLocalCache();
-  } catch(e) { console.error('Packaging read failed',e); setSyncBar('Packaging sync unavailable: '+e.message,'error'); }
+  } catch(e) { syncError=e.message; console.error('Packaging read failed',e); setSyncBar('Packaging sync unavailable: '+e.message,'error'); }
   renderPackagingStock(); updatePackagingOptions(); updateStockSizeDropdown();
   // Retry after the list has been loaded; failed changes remain visibly pending.
   if(pendingChanges.length) await flushPending();
   renderDashboard(); renderOrderList();
+  lastRefresh=Date.now();
+  return !syncError&&!pendingChanges.length;
+  } finally {loadBusy=false;}
 }
 async function saveData() {
   // Queue only records changed since the last confirmed Google Sheets snapshot.
@@ -1027,12 +1048,12 @@ async function saveData() {
   return await flushPending();
 }
 async function syncNow() {
-  await loadData();
+  const ok=await loadData();
   renderDashboard(); renderOrderList();
-  showToast(pendingChanges.length ? '⚠️ Some changes have not synced' : 'Google Sheets refreshed ✓');
+  showToast(ok ? 'Google Sheets refreshed ✓' : '⚠️ Sync incomplete — check status');
 }
 function setSyncBar(msg, type) { const b=document.getElementById('sync-bar'); document.getElementById('sync-msg').textContent=msg; b.className='sync-bar show '+type; }
-function hideSyncBar() { document.getElementById('sync-bar').className='sync-bar'; }
+function hideSyncBar() { const b=document.getElementById('sync-bar'); if(!pendingChanges.length&&!syncError&&!saveBusy&&!loadBusy) b.className='sync-bar'; }
 function setSpin(on) { document.getElementById('sync-btn').classList.toggle('spinning',on); }
 
 // ── NAV ──
@@ -2880,6 +2901,9 @@ function tidyShoppingReminderUi() {
   if(modalQuick && modalQuick.textContent.includes('Quick')) modalQuick.textContent = 'Quick pick';
 }
 
+// Retry queued writes when connectivity returns, without reloading an open form.
+window.addEventListener('online',()=>{if(!loadBusy&&!saveBusy&&pendingChanges.length) flushPending();});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!loadBusy&&!saveBusy&&Date.now()-lastRefresh>30000&&prevScreen==='home') syncNow();});
 async function init(){
   document.getElementById('header-date').textContent=new Date().toLocaleDateString('en-AU',{weekday:'short',day:'numeric',month:'short'});
   renderPackagingStock();
